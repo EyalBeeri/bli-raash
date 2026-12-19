@@ -20,20 +20,18 @@ ROOT = Path(__file__).parent
 MODEL = "sonnet"
 TRIAGE_MODEL = "haiku"  # cheap first pass: drops only the obvious, so the editor sees real candidates
 
-# Antigravity CLI (`agy`) subscription models, chosen for accuracy + subscription quota efficiency:
-# - Editor: Gemini 4 Neon (Medium) is the flagship Gemini 4 sweet-spot reasoning model. If Neon's 5-hour/weekly
-#   frontier bucket ever runs out, falls back to Gemini Helium (High) / Gemini 4 Hydrogen (High), which draw from
-#   the separate everyday quota pool so the feed never pauses.
-# - Triage: Gemini Helium (Low) (launched Dec 2026) — fast, separate non-Neon quota pool, only drops blatant junk.
+# Antigravity CLI (`agy`) subscription models:
+# Kept entirely in the high-efficiency `Gemini Flash` quota pool (Gemini Helium + Gemini 4 Hydrogen) so the 5-min
+# background feed consumes 0% of your `Gemini Pro` (`Neon` / `Carbon`) coding quota pool.
 AGY_MODELS = [os.environ["AGY_MODEL"]] if os.environ.get("AGY_MODEL") else [
-    "gemini-4-neon-medium",
-    "gemini-helium-high",
-    "gemini-4-hydrogen-high",
+    "gemini-helium-medium",
+    "gemini-4-hydrogen-medium",
 ]
 AGY_TRIAGE_MODELS = [os.environ["AGY_TRIAGE_MODEL"]] if os.environ.get("AGY_TRIAGE_MODEL") else [
     "gemini-helium-low",
     "gemini-4-hydrogen-low",
 ]
+MIN_TRIAGE_BATCH = 9    # skip the extra triage CLI call on small 5-min batches (<= 8 items) to halve invocations
 # Optional override: "auto" (default: try Claude first, fall back to agy), "claude", or "agy".
 LLM_PROVIDER = (os.environ.get("LLM_PROVIDER") or "auto").lower()
 _claude_unavailable = False  # set after Claude fails in this process so later calls go straight to agy
@@ -370,11 +368,14 @@ def run_once(con, log=print):
         "ORDER BY COALESCE(published, first_seen) DESC LIMIT 30",
         (UNCONFIRMED, (datetime.now(timezone.utc) - timedelta(hours=12)).isoformat(timespec="seconds"))).fetchall()
 
-    try:
-        drops, triage_cost = triage(stories, items, log=log)
-    except Exception as e:  # the first pass is an optimization; without it the editor sees everything
+    if len(items) >= MIN_TRIAGE_BATCH:
+        try:
+            drops, triage_cost = triage(stories, items, log=log)
+        except Exception as e:  # the first pass is an optimization; without it the editor sees everything
+            drops, triage_cost = {}, 0
+            log(f"triage failed, editor sees all items: {type(e).__name__}: {str(e)[:120]}")
+    else:
         drops, triage_cost = {}, 0
-        log(f"triage failed, editor sees all items: {type(e).__name__}: {str(e)[:120]}")
     for i, (cat, reason) in drops.items():
         con.execute("UPDATE items SET status='cut', cut_category=?, cut_reason=?, processed_at=? WHERE url=?",
                     (cat, reason, store.now_iso(), items[i]["url"]))
