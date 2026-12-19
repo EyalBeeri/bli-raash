@@ -125,6 +125,7 @@ def main():
     if can_edit:
         try:
             editor.rewrite_old(con, log=log)
+            editor.trim_long(con, log=log)
         except Exception as e:
             log(f"rewrite error: {type(e).__name__}: {str(e)[:300]}")
 

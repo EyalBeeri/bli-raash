@@ -52,13 +52,15 @@ You receive (1) the stories already in the feed and (2) new raw items scraped fr
 
 For each new item (by its index i) choose exactly one action:
 - "cut": the item fails the test. Give cut_category (one of the listed cut categories) and cut_reason (Hebrew, at most 10 words).
-- "attach": the item is about a story already in the feed and adds no material new fact. Set story to that story's id.
+- "attach": the item is about a story already in the feed and adds no material new fact (minor sub-details, secondary quotes, ceremonial greetings/condemnations, or local tactical updates that don't change the overall picture are "attach", NOT "story"). Set story to that story's id.
 - "story": the item passes the test. Set story to an existing story id when it is the same event and adds a material new fact, or to a new key ("new1", "new2", ...) for a new story. Items about the same new event share one key.
 
 UNCONFIRMED REPORTS are items cut earlier because only one outlet reported them. When a new item from a different outlet reports the same thing, the report is now confirmed: make it a story and list the report's id (u0, u1, ...) in that story's confirms.
 
 Then, in stories, output one entry for every new key and for every existing story that received a material new fact, with its complete current text (not a diff): headline, summary, topic, urgent.
-- When updating an existing story, rewrite it to the current state of affairs; keep it as short as before.
+- Keep summaries tight and brief: 2–3 short, single-clause sentences, typically 20–40 words and NEVER more than 50 words (even for complex events or after multiple updates). Never chain 3–4 clauses into one long sentence, and omit ceremonial remarks and minor sub-incidents.
+- When updating an existing story, rewrite it to the current state of affairs and replace old details rather than accumulating new ones; keep it within 20–45 words.
+- Set urgent=true ONLY for rare emergencies that justify buzzing the reader's phone immediately (Home Front Command instruction changes, major war escalation/ceasefire, or sudden nationwide shutdown such as closing Ben Gurion Airport / general strike). Protests, highway/Ayalon blocks, localized train disruptions, arrests, and political statements are ALWAYS urgent=false.
 - Use only facts from the items and the existing story. Never invent or infer facts.
 - Attribute a claim to the speaker or body that made it ("צה"ל מסר", "נתניהו אמר"). Never name the outlets in a headline or summary: the page already lists the outlets under every story, so "לפי ynet" only adds noise. The one exception: when outlets give different versions of a fact, say who reported which.
 - Many outlets covering something is not a reason to include it.
@@ -506,6 +508,52 @@ def rewrite_old(con, log=print, batch=30):
     con.commit()
     if todo:
         log(f"rewrite: {len(todo)} older stories named outlets, {changed} rewritten; cost ${cost or 0:.3f}")
+    return changed
+
+
+MAX_SUMMARY_WORDS = 52
+
+TRIM_SYSTEM = """You edit "בלי רעש", a calm, concise Hebrew news feed. The summaries below are too wordy.
+
+Condense each story's summary to 2–3 short, direct Hebrew sentences of 22–42 words total (never over 48 words):
+- Keep the core event, key numbers/decisions, practical takeaway, and speaker/body attributions ("צה"ל מסר", "לפי המשטרה").
+- Drop ceremonial filler, minor sub-incidents, secondary quotes, and long multi-clause chains.
+- Never invent facts and never name Israeli news outlets inside the text (unless outlets report conflicting versions).
+- Keep the headline unchanged unless trimming requires a minor fix (at most 12 words)."""
+
+TRIM_SCHEMA = {"type": "object", "properties": {"stories": {"type": "array", "items": {"type": "object", "properties": {
+    "id": {"type": "string"}, "summary": {"type": "string"},
+}, "required": ["id", "summary"]}}}, "required": ["stories"]}
+
+
+def trim_long(con, log=print, batch=20):
+    """Condense recent stories whose summary exceeded MAX_SUMMARY_WORDS so the feed stays crisp."""
+    since = (datetime.now(timezone.utc) - timedelta(hours=CONTEXT_HOURS)).isoformat(timespec="seconds")
+    done_key = lambda r: f"{r['id']}:{len(r['summary'])}"
+    seen = set(json.loads(store.get_meta(con, "trimmed_stories", "[]")))
+    rows = con.execute("SELECT id, headline, summary FROM stories WHERE updated >= ? ORDER BY updated DESC", (since,)).fetchall()
+    todo = {r["id"]: r for r in rows if len(r["summary"].split()) > MAX_SUMMARY_WORDS and done_key(r) not in seen}
+    if not todo:
+        return 0
+    picked = dict(list(todo.items())[:batch])
+    lines = [f"{r['id']} | {r['headline']} | {r['summary']}" for r in picked.values()]
+    out, cost = _llm_json(MODEL, AGY_MODELS, TRIM_SYSTEM, "STORIES (id | headline | summary):\n" + "\n".join(lines),
+                          TRIM_SCHEMA, "Condense the summaries according to your instructions.", log=log)
+    changed = 0
+    for s in out["stories"]:
+        r = picked.get(s.get("id"))
+        new_sum = (s.get("summary") or "").strip()
+        words = len(new_sum.split())
+        if not r or words < 10 or words >= len(r["summary"].split()):
+            continue
+        con.execute("UPDATE stories SET summary=? WHERE id=?", (new_sum, r["id"]))
+        seen.add(f"{r['id']}:{len(new_sum)}")
+        changed += 1
+    for r in picked.values():
+        seen.add(done_key(r))
+    store.set_meta(con, "trimmed_stories", json.dumps(sorted(seen)[-300:]))
+    con.commit()
+    log(f"trim: {len(picked)} wordy stories (> {MAX_SUMMARY_WORDS}w), {changed} condensed; cost ${cost or 0:.3f}")
     return changed
 
 
