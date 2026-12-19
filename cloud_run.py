@@ -39,7 +39,7 @@ def log(msg):
 
 # The Claude CLI's ways of saying the subscription's usage limit was reached, and when it resets
 # ("You've hit your session limit · resets 2:40am (UTC)", as on 2026-10-16, or "...limit reached|1760630400").
-LIMIT_RE = re.compile(r"hit your (?:\w+ )?limit|usage limit|limit reached|rate.?limit|\b429\b", re.I)
+LIMIT_RE = re.compile(r"hit your (?:\w+ )?limit|usage limit|limit reached|rate.?limit|\b429\b|quota|resource_exhausted", re.I)
 RESET_EPOCH_RE = re.compile(r"\|(\d{10})\b")
 RESET_CLOCK_RE = re.compile(r"resets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s*(?:\(([\w/+-]+)\))?", re.I)
 
@@ -98,10 +98,10 @@ def main():
     stale = store.expire_new(con, (datetime.now(timezone.utc) - timedelta(hours=STALE_HOURS)).isoformat(timespec="seconds"))
     if stale:
         log(f"expired {stale} items that went stale before the editor saw them")
-    can_edit = bool(os.environ.get("CLAUDE_CODE_OAUTH_TOKEN")) or not os.environ.get("GITHUB_ACTIONS")
+    can_edit = bool(os.environ.get("CLAUDE_CODE_OAUTH_TOKEN")) or editor.has_agy_auth() or not os.environ.get("GITHUB_ACTIONS")
     if not can_edit:
-        log("no Claude token secret yet: filtering paused, items wait")
-    edit_error = None if can_edit else "no Claude token secret (CLAUDE_CODE_OAUTH_TOKEN)"
+        log("no subscription token secret yet: filtering paused, items wait")
+    edit_error = None if can_edit else "no subscription token secret (CLAUDE_CODE_OAUTH_TOKEN or AGY_AUTH_BUNDLE)"
     for _ in range(MAX_EDIT_BATCHES if can_edit else 0):
         if not con.execute("SELECT 1 FROM items WHERE status='new' LIMIT 1").fetchone():
             break

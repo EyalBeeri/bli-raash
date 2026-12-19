@@ -28,14 +28,29 @@ jobs:
           path: data/bli.db
           key: state-${{ github.run_id }}
           restore-keys: state-
-      - name: Install Claude Code
-        run: npm install -g @anthropic-ai/claude-code
+      - name: Set up subscription CLI(s)
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          AGY_AUTH_BUNDLE: ${{ secrets.AGY_AUTH_BUNDLE }}
+        run: |
+          if [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ]; then
+            npm install -g @anthropic-ai/claude-code
+          fi
+          if [ -n "$AGY_AUTH_BUNDLE" ]; then
+            curl -fsSL https://antigravity.google/cli/install.sh | bash
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+            umask 077
+            printf '%s' "$AGY_AUTH_BUNDLE" | base64 -d | tar -xzf - -C "$HOME"
+            echo "AGY_AUTH_READY=1" >> "$GITHUB_ENV"
+          fi
       - name: Install the push library
         run: pip install -q pywebpush==2.5.0
       - name: Run one cycle
         id: run
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          AGY_CLI_DISABLE_AUTO_UPDATE: "true"
+          DBUS_SESSION_BUS_ADDRESS: ""
           PUSH_SUBSCRIPTION: ${{ secrets.PUSH_SUBSCRIPTION }}
           VAPID_PRIVATE_KEY: ${{ secrets.VAPID_PRIVATE_KEY }}
         run: python cloud_run.py

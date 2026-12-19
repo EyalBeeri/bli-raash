@@ -44,16 +44,9 @@ def judge(flashes):
     lines = [f"{i} | {f['published'].astimezone(timezone(timedelta(hours=3))):%d.%m %H:%M} | {f['title']} | {f['summary']}"
              for i, f in enumerate(flashes)]
     system = SYSTEM + (ROOT / "rules.md").read_text(encoding="utf-8")
-    cmd = ["claude", "-p", "Group and judge the flashes according to your instructions.",
-           "--model", editor.MODEL, "--tools", "", "--system-prompt", system,
-           "--json-schema", json.dumps(SCHEMA, ensure_ascii=False),
-           "--output-format", "json", "--no-session-persistence"]
-    r = subprocess.run(cmd, input="FLASHES (i | time | title | text):\n" + "\n".join(lines),
-                       capture_output=True, text=True, encoding="utf-8", timeout=900)
-    out = json.loads(r.stdout)
-    if out.get("is_error") or not out.get("structured_output"):
-        raise RuntimeError(f"judge failed: {str(out.get('result'))[:500]}")
-    return out["structured_output"]["events"], out.get("total_cost_usd")
+    out, cost = editor.call_llm(system, "FLASHES (i | time | title | text):\n" + "\n".join(lines), SCHEMA,
+                                "Group and judge the flashes according to your instructions.")
+    return out["events"], cost
 
 
 def build(name):
@@ -113,22 +106,15 @@ def score(name):
     for e in data["events"]:
         titles = " / ".join(f["title"] for f in e["flashes"])
         lines.append(f"{e['id']} | {titles} | {e['flashes'][0]['text']}")
-    cmd = ["claude", "-p", "Judge the events according to your instructions.",
-           "--model", editor.MODEL, "--tools", "",
-           "--system-prompt", SCORE_SYSTEM + (ROOT / "rules.md").read_text(encoding="utf-8"),
-           "--json-schema", json.dumps(SCORE_SCHEMA, ensure_ascii=False),
-           "--output-format", "json", "--no-session-persistence"]
-    r = subprocess.run(cmd, input="EVENTS (id | flash titles | first flash text):\n" + "\n".join(lines),
-                       capture_output=True, text=True, encoding="utf-8", timeout=900)
-    out = json.loads(r.stdout)
-    if out.get("is_error") or not out.get("structured_output"):
-        raise RuntimeError(f"score failed: {str(out.get('result'))[:500]}")
-    got = {v["id"]: v for v in out["structured_output"]["verdicts"]}
+    out, cost = editor.call_llm(SCORE_SYSTEM + (ROOT / "rules.md").read_text(encoding="utf-8"),
+                                "EVENTS (id | flash titles | first flash text):\n" + "\n".join(lines),
+                                SCORE_SCHEMA, "Judge the events according to your instructions.")
+    got = {v["id"]: v for v in out["verdicts"]}
     titles = {e["id"]: e["flashes"][0]["title"] for e in data["events"]}
     judged = [i for i, l in labels.items() if l.get("v") in ("in", "out") and i in got]
     wrong = [i for i in judged if got[i]["verdict"] != labels[i]["v"]]
     print(f"{name}: agree {len(judged) - len(wrong)}/{len(judged)}  (missing verdicts: {len(labels) - len(judged)}); "
-          f"cost ${out.get('total_cost_usd') or 0:.3f}")
+          f"cost ${cost or 0:.3f}")
     for i in wrong:
         print(f"  Eyal {labels[i]['v']:3} / editor {got[i]['verdict']:3} | {titles[i][:70]} | {got[i]['reason']}")
 

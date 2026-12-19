@@ -32,3 +32,19 @@ jobs:
           npm install -g @anthropic-ai/claude-code
           claude -p "Reply with the single word OK." --model haiku --tools "" --output-format json --no-session-persistence \
             | python -c "import json,sys; d=json.load(sys.stdin); print('claude:', d.get('result'), '| is_error:', d.get('is_error'))"
+      - name: Check the Antigravity subscription token
+        env:
+          AGY_AUTH_BUNDLE: ${{ secrets.AGY_AUTH_BUNDLE }}
+          AGY_CLI_DISABLE_AUTO_UPDATE: "true"
+          DBUS_SESSION_BUS_ADDRESS: ""
+        run: |
+          if [ -z "$AGY_AUTH_BUNDLE" ]; then echo "No AGY_AUTH_BUNDLE secret yet; skipping the Antigravity check."; exit 0; fi
+          curl -fsSL https://antigravity.google/cli/install.sh | bash
+          export PATH="$HOME/.local/bin:$PATH"
+          umask 077
+          printf '%s' "$AGY_AUTH_BUNDLE" | base64 -d | tar -xzf - -C "$HOME"
+          for m in gemini-4-neon-medium gemini-helium-low; do
+            echo "--- testing $m ---"
+            agy -p "Reply with ONLY the single word OK." --model "$m" --output-format json </dev/null \
+              | python -c "import json,sys; d=json.load(sys.stdin); print('$m:', repr(d.get('response')), '| status:', d.get('status'))"
+          done

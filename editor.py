@@ -1,8 +1,13 @@
-"""The editor step: one headless Claude call decides what each new item is and writes the stories."""
+"""The editor step: one headless CLI call (Claude Code, falling back to Antigravity CLI on your Google subscription)
+decides what each new item is and writes the stories."""
 import json
+import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -11,8 +16,28 @@ import sources
 import store
 
 ROOT = Path(__file__).parent
+# Claude Code models (used whenever CLAUDE_CODE_OAUTH_TOKEN is active — no code change needed to switch back):
 MODEL = "sonnet"
 TRIAGE_MODEL = "haiku"  # cheap first pass: drops only the obvious, so the editor sees real candidates
+
+# Antigravity CLI (`agy`) subscription models, chosen for accuracy + subscription quota efficiency:
+# - Editor: Gemini 4 Neon (Medium) is the flagship Gemini 4 sweet-spot reasoning model. If Neon's 5-hour/weekly
+#   frontier bucket ever runs out, falls back to Gemini Helium (High) / Gemini 4 Hydrogen (High), which draw from
+#   the separate everyday quota pool so the feed never pauses.
+# - Triage: Gemini Helium (Low) (launched Dec 2026) — fast, separate non-Neon quota pool, only drops blatant junk.
+AGY_MODELS = [os.environ["AGY_MODEL"]] if os.environ.get("AGY_MODEL") else [
+    "gemini-4-neon-medium",
+    "gemini-helium-high",
+    "gemini-4-hydrogen-high",
+]
+AGY_TRIAGE_MODELS = [os.environ["AGY_TRIAGE_MODEL"]] if os.environ.get("AGY_TRIAGE_MODEL") else [
+    "gemini-helium-low",
+    "gemini-4-hydrogen-low",
+]
+# Optional override: "auto" (default: try Claude first, fall back to agy), "claude", or "agy".
+LLM_PROVIDER = (os.environ.get("LLM_PROVIDER") or "auto").lower()
+_claude_unavailable = False  # set after Claude fails in this process so later calls go straight to agy
+_skip_agy_models = set()     # models unavailable/exhausted on this account during this run
 FULL_CONTEXT_HOURS = 12  # older stories are shown to the editor by headline only
 MAX_BATCH = 60          # new items per call; halved after each failed attempt
 MAX_ATTEMPTS = 3        # an item the editor fails on this many times is dropped
@@ -92,12 +117,12 @@ TRIAGE_SCHEMA = {
 }
 
 
-def triage(stories, items):
+def triage(stories, items, log=print):
     """Returns ({index: (cut_category, cut_reason)} for obvious drops, cost)."""
     lines = ["EXISTING STORY HEADLINES:"] + [f"- {s['headline']}" for s in stories] + ["", "NEW ITEMS (i | outlet | title | summary):"]
     lines += [f"{i} | {it['source']} | {it['title']} | {(it['summary'] or '')[:160]}" for i, it in enumerate(items)]
-    out, cost = _claude_json(TRIAGE_MODEL, TRIAGE_SYSTEM, "\n".join(lines), TRIAGE_SCHEMA,
-                             "Pre-screen the new items according to your instructions.")
+    out, cost = _llm_json(TRIAGE_MODEL, AGY_TRIAGE_MODELS, TRIAGE_SYSTEM, "\n".join(lines), TRIAGE_SCHEMA,
+                          "Pre-screen the new items according to your instructions.", log=log)
     drops = {}
     for d in out["items"]:
         i = d.get("i")
@@ -132,9 +157,184 @@ def build_input(items, unconfirmed=()):
     return "\n".join(lines)
 
 
-def call_claude(context, user_input):
+def call_claude(context, user_input, log=print):
     system = SYSTEM + (ROOT / "rules.md").read_text(encoding="utf-8") + "\n\n" + context
-    return _claude_json(MODEL, system, user_input, SCHEMA, "Process the new items according to your instructions.")
+    return _llm_json(MODEL, AGY_MODELS, system, user_input, SCHEMA,
+                     "Process the new items according to your instructions.", log=log)
+
+
+def call_llm(system, user_input, schema, prompt, log=print):
+    """Shared entry point for calibration/scoring scripts using the main editor model."""
+    return _llm_json(MODEL, AGY_MODELS, system, user_input, schema, prompt, log=log)
+
+
+def _agy_bin():
+    found = shutil.which("agy")
+    if found:
+        return found
+    for candidate in (Path.home() / ".local" / "bin" / "agy",
+                      Path(os.environ.get("LOCALAPPDATA") or "") / "agy" / "bin" / "agy.exe"):
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
+def has_agy_auth():
+    """True when Antigravity CLI (`agy`) is available and configured (CI bundle or local install)."""
+    if os.environ.get("AGY_AUTH_READY") or os.environ.get("AGY_AUTH_BUNDLE"):
+        return True
+    return not os.environ.get("GITHUB_ACTIONS") and _agy_bin() is not None
+
+
+def _llm_json(claude_model, agy_models, system, user_input, schema, prompt, log=print):
+    """Try Claude Code CLI first when configured; fall back to Antigravity CLI (`agy`) on failure."""
+    global _claude_unavailable
+    in_ci = bool(os.environ.get("GITHUB_ACTIONS"))
+    has_claude = LLM_PROVIDER != "agy" and (
+        bool(os.environ.get("CLAUDE_CODE_OAUTH_TOKEN")) or (not in_ci and shutil.which("claude") is not None)
+    )
+    has_agy = LLM_PROVIDER != "claude" and has_agy_auth()
+
+    if has_claude and not _claude_unavailable:
+        try:
+            return _claude_json(claude_model, system, user_input, schema, prompt)
+        except Exception as e:
+            if not has_agy:
+                raise
+            _claude_unavailable = True
+            log(f"Claude unavailable ({str(e)[:120]}); falling back to Antigravity CLI (agy)")
+    elif not has_agy:
+        raise RuntimeError("no subscription credentials configured (CLAUDE_CODE_OAUTH_TOKEN or AGY_AUTH_BUNDLE)")
+
+    candidates = [m for m in agy_models if m not in _skip_agy_models] or list(agy_models)
+    last_err = None
+    for idx, amodel in enumerate(candidates):
+        try:
+            return _agy_json(amodel, system, user_input, schema, prompt)
+        except Exception as e:
+            last_err = e
+            msg = str(e).lower()
+            # Model unavailable on plan or quota bucket temporarily exhausted -> drop to next model tier.
+            if any(k in msg for k in ("not recognized", "not available", "404", "429", "quota", "limit",
+                                      "capacity", "overloaded", "exhausted", "resource_exhausted", "503")) and idx + 1 < len(candidates):
+                if any(k in msg for k in ("not recognized", "not available", "404", "quota", "limit", "exhausted")):
+                    _skip_agy_models.add(amodel)
+                log(f"agy model {amodel} unavailable ({str(e)[:100]}); trying {candidates[idx + 1]}")
+                continue
+            raise
+    raise last_err
+
+
+def _agy_json(model, system, user_input, schema, prompt):
+    """Run one stateless structured-JSON turn with Antigravity CLI (`agy`) using stream-json + --json-schema."""
+    agy = _agy_bin()
+    if not agy:
+        raise RuntimeError("agy CLI binary not found")
+
+    full_prompt = (
+        f"{system}\n\n"
+        "IMPORTANT: Do NOT call any tools or read/write any files. "
+        "Answer strictly from the text below and conform to the enforced JSON schema.\n\n"
+        f"{prompt}\n\n{user_input}"
+    )
+    msg_line = json.dumps({"event": "user", "message": {"content": full_prompt}}, ensure_ascii=False) + "\n"
+
+    with tempfile.TemporaryDirectory(prefix="bli_agy_") as tmp:
+        tmp_path = Path(tmp)
+        schema_path = tmp_path / "schema.json"
+        settings_path = tmp_path / "settings.json"
+        schema_path.write_text(json.dumps(schema, ensure_ascii=False), encoding="utf-8")
+        # Session-only settings: strict permission mode soft-denies any accidental tool attempt in headless mode.
+        settings_path.write_text(json.dumps({
+            "toolPermission": "strict",
+            "agentMode": "",
+            "disableSlashCommands": True,
+        }), encoding="utf-8")
+
+        env = os.environ.copy()
+        env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+        if os.environ.get("GITHUB_ACTIONS"):
+            env["DBUS_SESSION_BUS_ADDRESS"] = ""
+        # Ensure subscription quota is used, never accidental API key billing.
+        env.pop("GEMINI_API_KEY", None)
+        env.pop("GOOGLE_API_KEY", None)
+
+        cmd = [
+            agy,
+            "--input-format", "stream-json",
+            "--output-format", "stream-json",
+            "--json-schema", str(schema_path),
+            "--model", model,
+            "--disable-slash-commands",
+            "--print-timeout", "10m",
+            "--settings", str(settings_path),
+        ]
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            cwd=tmp,
+            env=env,
+        )
+        stderr_lines = []
+        auth_failed = threading.Event()
+
+        def _watch_stderr():
+            for err_line in proc.stderr:
+                stderr_lines.append(err_line)
+                if "Authentication required" in err_line or "Waiting for authentication" in err_line:
+                    auth_failed.set()
+                    proc.kill()
+
+        watcher = threading.Thread(target=_watch_stderr, daemon=True)
+        watcher.start()
+        try:
+            proc.stdin.write(msg_line)
+            proc.stdin.close()
+
+            result_obj = None
+            stdout_tail = []
+            for line in proc.stdout:
+                s = line.strip()
+                if not s:
+                    continue
+                stdout_tail.append(s)
+                if len(stdout_tail) > 10:
+                    stdout_tail.pop(0)
+                if "Authentication required" in s or "Waiting for authentication" in s:
+                    auth_failed.set()
+                    proc.kill()
+                    break
+                try:
+                    ev = json.loads(s)
+                except json.JSONDecodeError:
+                    continue
+                if ev.get("event") == "result":
+                    result_obj = ev.get("result") or {}
+
+            watcher.join(timeout=5)
+            rc = proc.wait(timeout=30)
+        except Exception:
+            proc.kill()
+            proc.wait()
+            raise
+
+    stderr_text = "".join(stderr_lines)
+    if auth_failed.is_set() or "Authentication required" in stderr_text:
+        raise RuntimeError("agy authentication required (AGY_AUTH_BUNDLE missing or expired)")
+    if not result_obj:
+        raise RuntimeError(f"agy returned no result (exit {rc}): {' '.join(stdout_tail)[-400:]} {stderr_text[-400:]}")
+    if result_obj.get("status") != "SUCCESS":
+        raise RuntimeError(f"agy failed ({result_obj.get('status')}): {str(result_obj.get('error') or result_obj.get('response'))[:500]}")
+    structured = result_obj.get("structured_output")
+    if not structured and isinstance(result_obj.get("response"), str):
+        structured = json.loads(result_obj["response"])
+    if not isinstance(structured, dict):
+        raise RuntimeError(f"agy returned empty structured_output: {str(result_obj)[:500]}")
+    return structured, 0.0
 
 
 def _claude_json(model, system, user_input, schema, prompt):
@@ -169,7 +369,7 @@ def run_once(con, log=print):
         (UNCONFIRMED, (datetime.now(timezone.utc) - timedelta(hours=12)).isoformat(timespec="seconds"))).fetchall()
 
     try:
-        drops, triage_cost = triage(stories, items)
+        drops, triage_cost = triage(stories, items, log=log)
     except Exception as e:  # the first pass is an optimization; without it the editor sees everything
         drops, triage_cost = {}, 0
         log(f"triage failed, editor sees all items: {type(e).__name__}: {str(e)[:120]}")
@@ -184,7 +384,7 @@ def run_once(con, log=print):
         return total
 
     try:
-        result, cost = call_claude(build_context(stories), build_input(items, unconfirmed))
+        result, cost = call_claude(build_context(stories), build_input(items, unconfirmed), log=log)
     except Exception:
         _note_attempt(con, items)
         raise
@@ -288,8 +488,8 @@ def rewrite_old(con, log=print, batch=30):
     changed, cost = 0, 0
     if todo:
         lines = [f"{r['id']} | {r['headline']} | {r['summary']}" for r in todo.values()]
-        out, cost = _claude_json(MODEL, REWRITE_SYSTEM, "STORIES (id | headline | summary):\n" + "\n".join(lines),
-                                 REWRITE_SCHEMA, "Rewrite the stories according to your instructions.")
+        out, cost = _llm_json(MODEL, AGY_MODELS, REWRITE_SYSTEM, "STORIES (id | headline | summary):\n" + "\n".join(lines),
+                              REWRITE_SCHEMA, "Rewrite the stories according to your instructions.", log=log)
         for s in out["stories"]:
             r = todo.get(s.get("id"))
             # An unknown id or a suspiciously short rewrite keeps the old text.
