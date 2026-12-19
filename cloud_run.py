@@ -95,10 +95,20 @@ def main():
     bad = [f"{h['source']} ({h.get('error', '')[:60]})" for h in health.values() if not h["ok"]]
     log(f"fetch: {added} new{'; failing: ' + ', '.join(bad) if bad else ''}")
 
-    stale = store.expire_new(con, (datetime.now(timezone.utc) - timedelta(hours=STALE_HOURS)).isoformat(timespec="seconds"))
+    stale_cutoff = (datetime.now(timezone.utc) - timedelta(hours=STALE_HOURS)).isoformat(timespec="seconds")
+    stale = store.expire_new(con, stale_cutoff)
     if stale:
         log(f"expired {stale} items that went stale before the editor saw them")
     can_edit = bool(os.environ.get("CLAUDE_CODE_OAUTH_TOKEN")) or editor.has_agy_auth() or not os.environ.get("GITHUB_ACTIONS")
+    if can_edit:
+        rescued = con.execute(
+            "UPDATE items SET status='new', attempts=0, cut_category=NULL, cut_reason=NULL, processed_at=NULL "
+            "WHERE status='cut' AND cut_reason='לא עובד' AND COALESCE(published, first_seen) >= ?",
+            (stale_cutoff,),
+        ).rowcount
+        if rescued:
+            con.commit()
+            log(f"rescued {rescued} recent items previously dropped during an editor outage")
     if not can_edit:
         log("no subscription token secret yet: filtering paused, items wait")
     edit_error = None if can_edit else "no subscription token secret (CLAUDE_CODE_OAUTH_TOKEN or AGY_AUTH_BUNDLE)"

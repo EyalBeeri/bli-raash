@@ -385,8 +385,9 @@ def run_once(con, log=print):
 
     try:
         result, cost = call_claude(build_context(stories), build_input(items, unconfirmed), log=log)
-    except Exception:
-        _note_attempt(con, items)
+    except Exception as e:
+        if not _is_outage_error(e):
+            _note_attempt(con, items)
         raise
     cost = (cost or 0) + (triage_cost or 0)
     written = {s["key"]: s for s in result["stories"]}
@@ -508,11 +509,21 @@ def rewrite_old(con, log=print, batch=30):
     return changed
 
 
+def _is_outage_error(err):
+    """Auth, subscription, or quota errors shouldn't burn per-item attempts and drop news as broken."""
+    msg = str(err).lower()
+    return any(k in msg for k in (
+        "subscription", "authentication required", "not signed in", "no subscription credentials",
+        "billing", "past due", "hit your", "usage limit", "limit reached", "rate limit", "rate-limit",
+        "quota", "resource_exhausted", "overloaded", "429", "503",
+    ))
+
+
 def _note_attempt(con, items):
-    """Count a failed attempt on these items; drop the ones that have failed MAX_ATTEMPTS times."""
+    """Count a failed content attempt on these items; drop the ones that have failed MAX_ATTEMPTS times."""
     for it in items:
         if it["attempts"] + 1 >= MAX_ATTEMPTS:
-            con.execute("UPDATE items SET status='cut', cut_category='אחר', cut_reason='לא עובד', processed_at=? WHERE url=?",
+            con.execute("UPDATE items SET status='cut', cut_category='אחר', cut_reason='נכשל בעריכה', processed_at=? WHERE url=?",
                         (store.now_iso(), it["url"]))
         else:
             con.execute("UPDATE items SET attempts=attempts+1 WHERE url=?", (it["url"],))
